@@ -18,18 +18,27 @@ does not prove a change works: check the behaviour itself.
 
 ## Boot
 
-- [ ] The console shows `[OutpostSupplyLines] loaded (v0.1.0).` and no `[LUA ERROR]` line, and no red line about
-  `chefsworkstation`, `securityammoworkstation`, a missing texture, a missing sound or a missing content package.
+- [ ] The console shows `[OutpostSupplyLines] loaded (v0.1.0).` and no `[LUA ERROR]` or `[OutpostSupplyLines] error`
+  line, and no red line about `chefsworkstation`, `securityammoworkstation`, a missing texture, a missing sound or a
+  missing content package.
+- [ ] At the player outpost the console shows one `[OutpostSupplyLines] player outpost: N stations, M containers`
+  line with both numbers above 0, and no `no crafting station found`, `no storage container found` or
+  `Level.StartOutpost is nil` line.
 - [ ] The chef's workstation sprite draws normally (vanilla `Content/Items/Workstations/workstations.png`).
 - [ ] The chef's workstation plays its loop sound while cooking (DLC `MACHINERY_chefStationLoop.ogg`).
 - [ ] The security ammo workstation sprite draws normally (DLC `DlcWorkstations.png`).
 
 ## Workstation recipes per shift (`MaximumRecipesPerTick` 1 -> 5)
 
-- [ ] **Saved value or prefab, chef (open question):** the save stores `MaximumRecipesPerTick="1"` on the existing
-  chef's `ResourceGenerator`. With raw food for at least 5 recipes in storage and a chef assigned, advance one
-  work shift and read the economy log: up to 5 cooking conversions means the prefab wins on load; 1 means the
-  saved value wins (then note it, and test a newly placed chef's workstation).
+- [ ] **Saved value or prefab, chef:** the save stores `MaximumRecipesPerTick="1"` on the existing chef's
+  `ResourceGenerator`. Reading the game code says the cap is rebuilt from the prefab (5) when the outpost is loaded,
+  and read from the save (1) while you are away until the outpost has been loaded and saved once. With raw food for
+  at least 5 recipes in storage and a chef assigned, load the outpost, advance one work shift there and read the
+  economy log: up to 5 cooking conversions confirms the first half; 1 means the saved value wins on load (note it,
+  and test a newly placed chef's workstation).
+- [ ] **Saved value while away:** from a save made before the mod was enabled, travel away from the outpost
+  without loading it, advance a shift and read the outpost's economy log: expect 1 conversion. Then load the
+  outpost once, save, travel away again and advance a shift: expect up to 5.
 - [ ] **Saved value or prefab, ammo workstation:** the same check for `securityammoworkstation` with materials
   for at least 5 enabled ammo recipes and a security officer assigned.
 - [ ] **Load order, reversed:** move Outpost Supply Lines below Home & Harbor Expansion and repeat the chef check:
@@ -44,27 +53,32 @@ does not prove a change works: check the behaviour itself.
   available and can be used.
 - [ ] Build a Descendant fabricator and a Descendant medical fabricator in the outpost (or swap one in), play 30 s:
   both offer cabinet contents.
-- [ ] Build a supplies cabinet with an ingredient in it, play 30 s: the fabricator offers it. The outpost's
-  medical compartments are still not offered.
-- [ ] The chef's workstation offers fish held in the fisher's workstation (for example illusoroid mantle), and the
-  medical fabricator offers opium held in the diver-gatherer's workstation, without carrying them.
+- [ ] Build a supplies cabinet, a toxic cabinet and a medical compartment, each with an ingredient in it, play
+  30 s: the fabricator offers all three. The outpost's own medical compartments are still not offered.
+- [ ] Put an ingredient in the fisher's workstation (for example illusoroid mantle) and one in the diver-gatherer's
+  workstation: the chef's workstation and the fabricator offer them without carrying them.
+- [ ] **Gatherer catch (unknown):** assign a fisher and a diver-gatherer, advance a work shift, and open both
+  stations. Note whether any catch was put in them (the saved fisher's station held only its diving knife); README
+  claims nothing more.
 - [ ] The rancher's and farmer's workstations' contents are not offered.
-- [ ] **Dwellers and linked cabinets (unknown):** note the uranium and thorium in the engineering cabinet
-  (`mediumsteelcabinet`, tag `outpostengcab`), advance a few work shifts with an electrician assigned, and check
-  whether those stacks shrink. If they do, dwellers draw from linked cabinets: report it.
 - [ ] Secure cabinet ingredients are available with the right ID card and not without it.
 - [ ] Vending machines and the research terminal do not offer cabinet contents.
 - [ ] Dwellers' dorm cabinets, diving suit lockers, oxygen tank shelves, ammo shelves and crates are not used as
   ingredient sources.
-- [ ] Build a new steel cabinet mid-round with an ingredient in it, play 30 s unpaused: the fabricator now offers
-  it. While paused it does not change.
-- [ ] Save, quit and reload at the outpost: crafting still works, and the console stays quiet (no new
-  `linked ... pair(s)` line, since the links were saved).
-- [ ] `cl_reloadlua` mid-round: no `[LUA ERROR]`, and crafting from cabinets still works.
+- [ ] Build a new steel cabinet mid-round with an ingredient in it, play about 30 s unpaused: the fabricator now
+  offers it. While paused it does not change.
+- [ ] Play a few minutes at the outpost: no stutter about every 30 seconds (the rescan is spread over frames).
+- [ ] Save, quit and reload at the outpost: crafting still works, no new `linked ... pair(s)` line appears (the
+  links were saved), the summary line appears once, and there is no `[OutpostSupplyLines] error` line.
+- [ ] `cl_reloadlua` mid-round: no `[LUA ERROR]` or `[OutpostSupplyLines] error` line, and crafting from cabinets
+  still works.
 
 ## Safety
 
 - [ ] At an NPC-owned outpost, its workstations do not offer the contents of its cabinets.
 - [ ] At your outpost, a fabricator on your docked submarine does not offer outpost cabinet contents, and outpost
   stations do not offer your submarine's cabinets.
-- [ ] Leave your outpost for an NPC outpost: on arrival its stations are not linked.
+- [ ] Leave your outpost for an NPC outpost: on arrival its stations are not linked, and the console shows no
+  `player outpost:` line.
+- [ ] Disable Outpost Supply Lines, reload at your outpost: crafting still uses the cabinets (the links stay in the
+  save as vanilla links), with no error.

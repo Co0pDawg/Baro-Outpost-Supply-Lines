@@ -6,7 +6,10 @@
 -- Loads the real Lua/Autorun/outpost_supply_lines.lua against stub game globals that model what
 -- LuaCs/MoonSharp hand to Lua:
 --   * C# collections (Submarine.GetItems(false), Item.ItemList, item.linkedTo) are iterated with a bare
---     for-in, so the stubs are function iterators, never tables, and have no GetEnumerator().
+--     for-in, so the stubs are function iterators, never tables, and have no GetEnumerator(). (In the
+--     game MoonSharp converts an unregistered List<T> into a fresh Lua table, which a bare for-in also
+--     walks there; reference Lua cannot walk a table that way, and the iterator keeps the mod from
+--     indexing the collection directly.)
 --   * Submarine.GetItems(false) returns the items whose Submarine is that sub, without docked or
 --     connected subs (Submarine.cs GetItems -> GetEntities -> IsEntityFoundOnThisSub). Both it and
 --     Item.ItemList count as a scan (world.scans).
@@ -18,6 +21,9 @@
 --   * Level.StartLocation is the campaign's current location and Level.StartOutpost its outpost
 --     (Level.cs GenerateOutposts; GameSession.StartLocation => Map.CurrentLocation).
 --   * The think hook fires while the game is paused; Timer.GetTime keeps running then.
+--   * opts.items_as_table makes Submarine.GetItems(false) return a fresh Lua table, as MoonSharp does
+--     in game with an unregistered List<T> (measured on the LuaCs MoonSharp DLL).
+--   * opts.throw_on on a stub item names a member whose read throws, to model a failing C# call.
 
 local script_dir = (arg and arg[0] or ""):match("^(.*)[/\\][^/\\]*$") or "."
 local mod_dir = script_dir .. "/../OutpostSupplyLines"
@@ -90,7 +96,13 @@ local function new_submarine(name)
         if also_connected ~= false then error("GetItems must be called with false") end
         world.scans = world.scans + 1
         -- The game filters in C#; the stub keeps a per-sub list so the filter costs no Lua time.
-        return enumerate(world.by_sub[sub] or {})
+        local own = world.by_sub[sub] or {}
+        if world.items_as_table then
+            local copy = {}
+            for i = 1, #own do copy[i] = own[i] end
+            return copy
+        end
+        return enumerate(own)
     end
     function sub.proxy()
         return setmetatable({}, {
@@ -121,6 +133,7 @@ local function new_item(opts)
         sub = opts.sub,
         removed = opts.removed == true,
         linked = {},
+        throw_on = opts.throw_on,
     }
     for _, comp in ipairs(opts.components or {}) do
         raw.components[comp] = { __component = comp, }
@@ -139,6 +152,7 @@ local function new_item(opts)
     end
     local proxy = setmetatable({}, {
         __index = function(_, key)
+            if key == raw.throw_on then error("stub " .. key .. " failed\nstack") end
             if key == "ID" then return raw.ID end
             if key == "Removed" then return raw.removed end
             if key == "Submarine" then
@@ -189,6 +203,7 @@ local function install_stubs(opts)
         by_id = {},
         by_sub = {},
         scans = 0,
+        items_as_table = opts.items_as_table == true,
         paused = opts.paused == true,
         round_started = opts.round_started == true,
         is_campaign = opts.campaign ~= false,
@@ -306,6 +321,27 @@ local function count_hooks(event)
     if group == nil then return 0 end
     local n = 0
     for _ in pairs(group) do n = n + 1 end
+    return n
+end
+
+-- Fires think until the periodic pass in progress ends; returns the number of thinks, or nil when
+-- the pass is still running after `limit` thinks.
+local function drive_pass(limit)
+    local thinks = 0
+    while OutpostSupplyLines.pass ~= nil do
+        if thinks >= (limit or 1000) then return nil end
+        fire_hook("think")
+        thinks = thinks + 1
+    end
+    return thinks
+end
+
+-- Number of captured log lines that contain `text`.
+local function count_printed(text)
+    local n = 0
+    for _, line in ipairs(world.printed) do
+        if line:find(text, 1, true) then n = n + 1 end
+    end
     return n
 end
 
@@ -447,7 +483,10 @@ local EXPECTED_SOURCES = { 6867, 3655, 3496, 4252, }
 -- including the player-built supplies cabinet 6918 (suppliescontainer,container,detachable), and the
 -- gatherer stations' containers: fisher 6185 (fishcontainer) and diver-gatherer 5903 (medfabcab).
 local EXPECTED_TARGETS = { 5076, 5382, 7038, 3478, 7039, 4257, 5690, 6493, 6918, 3953, 5383, 6185, 5903, }
--- Every detachable or suppliescontainer item in the save that is not storage.
+-- The detachable or suppliescontainer containers in the save that are not storage. The detachable
+-- workstations that are not storage (security 5955, ammo 6070, miner 6920; the farmers 6071 and 6187
+-- are listed in their own scenario) are not; the first scenario's "links only expected targets" check
+-- covers every item.
 local DETACHABLE_OR_SUPPLIES_NON_TARGETS = { 6917, 6919, 6863, 6864, 6865, 6866, 4696, 4698, 4699, 4700, 4701,
     4702, 4703, 4704, 7561, 7562, }
 
@@ -491,12 +530,9 @@ local function scenario(name, fn)
     scenarios[#scenarios + 1] = { name = name, fn = fn, }
 end
 
-scenario("Randkluft: sources link to every storage cabinet and nothing else", function()
-    local randkluft = new_submarine("Randkluft")
-    load_mod(player_outpost_opts(randkluft))
-    build_randkluft(randkluft)
-    fire_hook("roundStart")
-
+-- Asserts the links on every Randkluft item after one scan of the fixture: each expected source links
+-- each expected target exactly once, and nothing else is linked.
+local function assert_randkluft_links()
     local sources, targets = id_set(EXPECTED_SOURCES), id_set(EXPECTED_TARGETS)
     -- 4 sources x 13 targets, minus the fabricator -> 7038 link the save already has.
     eq("new links added", OutpostSupplyLines.last_scan_added, 4 * 13 - 1)
@@ -522,6 +558,16 @@ scenario("Randkluft: sources link to every storage cabinet and nothing else", fu
         for tid in pairs(ids) do
             check(label(sid) .. " links only expected targets", targets[tid] == true, "linked " .. label(tid))
         end
+    end
+end
+
+scenario("Randkluft: sources link to every storage cabinet and nothing else", function()
+    for _, as_table in ipairs({ false, true, }) do
+        local randkluft = new_submarine("Randkluft")
+        load_mod(player_outpost_opts(randkluft, { items_as_table = as_table, }))
+        build_randkluft(randkluft)
+        fire_hook("roundStart")
+        assert_randkluft_links()
     end
 end)
 
@@ -604,7 +650,14 @@ scenario("Descendant fabricators link by identifier; research station and vendin
         components = { "Fabricator", "ItemContainer", "WorkstationComponent", }, sub = randkluft, })
     local untagged_other = new_item({ identifier = "deconstructor", tags = "",
         components = { "Fabricator", "ItemContainer", }, sub = randkluft, })
+    -- Biofuel processor: tag and components from DLC PowerItems.xml:64-90 (a Fabricator and two
+    -- ItemContainers). Its own generator consumes raw plants, so it is deliberately not linked.
+    local biofuel = new_item({ identifier = "biofuelprocessor", tags = "biofuelfabricator",
+        components = { "Fabricator", "ItemContainer", }, sub = randkluft, })
     fire_hook("roundStart")
+    for _, sid in ipairs(EXPECTED_SOURCES) do
+        eq(label(sid) .. " not linked to the biofuel processor", linked_ids(world.by_id[sid])[biofuel.ID], nil)
+    end
     for _, fab in ipairs({ desc_fab, desc_medfab, }) do
         local ids, total = linked_ids(fab)
         eq(world.raw[fab].identifier .. " link count", total, #EXPECTED_TARGETS)
@@ -612,7 +665,7 @@ scenario("Descendant fabricators link by identifier; research station and vendin
             eq(world.raw[fab].identifier .. " -> " .. label(tid), ids[tid], 1)
         end
     end
-    for _, item in ipairs({ research, untagged_other, world.by_id[3167], world.by_id[3168], world.by_id[4255],
+    for _, item in ipairs({ research, untagged_other, biofuel, world.by_id[3167], world.by_id[3168], world.by_id[4255],
         world.by_id[4516], world.by_id[4517], world.by_id[4928], }) do
         local _, total = linked_ids(item)
         eq(world.raw[item].identifier .. "#" .. tostring(item.ID) .. " gets no links", total, 0)
@@ -632,7 +685,38 @@ scenario("location type is not playeroutpost: nothing happens and no item is sca
         eq(loc_type .. " never scans items", world.scans, 0)
         local _, chef_links = linked_ids(world.by_id[6867])
         eq(loc_type .. " chef has 0 links", chef_links, 0)
+        eq(loc_type .. " logs only the loaded line", #world.printed, 1)
     end
+end)
+
+scenario("current location is a player outpost but the level's start location is not: nothing, silently", function()
+    local npc = new_submarine("NPC Outpost")
+    load_mod({ current_location = "PlayerOutpost", start_location = "Outpost", start_outpost = npc,
+        round_started = true, })
+    build_randkluft(npc)
+    fire_hook("roundStart")
+    world.time = world.time + 60
+    fire_hook("think")
+    eq("adds 0 links", OutpostSupplyLines.total_added, 0)
+    eq("never scans items", world.scans, 0)
+    local _, chef_links = linked_ids(world.by_id[6867])
+    eq("NPC chef has 0 links", chef_links, 0)
+    eq("logs only the loaded line", #world.printed, 1)
+end)
+
+scenario("player outpost with no outpost submarine: one line per round, no scan", function()
+    load_mod({ current_location = "PlayerOutpost", start_outpost = nil, round_started = true, })
+    fire_hook("roundStart")
+    for _ = 1, 3 do
+        world.time = world.time + 31
+        fire_hook("think")
+    end
+    eq("never scans items", world.scans, 0)
+    eq("StartOutpost nil logged once this round", count_printed("Level.StartOutpost is nil"), 1)
+    eq("no summary line", count_printed("stations,"), 0)
+    fire_hook("roundEnd")
+    fire_hook("roundStart")
+    eq("logged again next round", count_printed("Level.StartOutpost is nil"), 2)
 end)
 
 scenario("travelling from an NPC location to the player outpost does not link either outpost", function()
@@ -724,6 +808,9 @@ scenario("think: rescans at most every 30 s, never while paused, and links a new
     world.paused = false
     fire_hook("think")
     eq("unpaused at +35 s scans once", world.scans, reads + 1)
+    check("the rescan is a pass spread over thinks", OutpostSupplyLines.pass ~= nil)
+    check("the pass ends", drive_pass() ~= nil)
+    eq("the pass reads the item list once", world.scans, reads + 1)
     eq("only the new cabinet is linked", OutpostSupplyLines.last_scan_added, 1)
     local ids, total = linked_ids(chef)
     eq("chef has 2 links", total, 2)
@@ -736,6 +823,7 @@ scenario("think: rescans at most every 30 s, never while paused, and links a new
     world.time = 165
     fire_hook("think")
     eq("+30 s after the rescan scans", world.scans, reads + 2)
+    check("the second pass ends", drive_pass() ~= nil)
 
     world.round_started = false
     world.time = 500
@@ -752,14 +840,22 @@ scenario("client and server both link; cl_reloadlua mid-round adds no hook and n
         local side_name = side.client and "client" or "server"
         eq(side_name .. " links", OutpostSupplyLines.last_scan_added, 51)
 
+        -- A cabinet built before the reload: the reload's own scan must link it, once per station.
+        local new_cab = new_item({ identifier = "steelcabinet", tags = "container,locker,detachable",
+            components = { "ItemContainer", }, sub = randkluft, })
+        local scans_before = world.scans
         world.round_started = true
         run_script()
         eq(side_name .. " roundStart hook not duplicated", count_hooks("roundStart"), 1)
         eq(side_name .. " think hook not duplicated", count_hooks("think"), 1)
         eq(side_name .. " roundEnd hook not duplicated", count_hooks("roundEnd"), 1)
-        eq(side_name .. " reload adds no link", OutpostSupplyLines.last_scan_added, 0)
-        local _, chef_total = linked_ids(world.by_id[6867])
-        eq(side_name .. " chef still has 13 links", chef_total, 13)
+        eq(side_name .. " reload rescans", world.scans, scans_before + 1)
+        check(side_name .. " reload starts the rescan clock", OutpostSupplyLines.last_scan ~= nil)
+        eq(side_name .. " reload links only the new cabinet, once per station", OutpostSupplyLines.last_scan_added,
+            #EXPECTED_SOURCES)
+        local chef_ids, chef_total = linked_ids(world.by_id[6867])
+        eq(side_name .. " chef has 13 + 1 links", chef_total, 14)
+        eq(side_name .. " chef -> new cabinet once", chef_ids[new_cab.ID], 1)
     end
 end)
 
@@ -791,7 +887,7 @@ scenario("removed items, a station without a Fabricator, and an item that is bot
     eq("removed fabricator gets 0 links", removed_total, 0)
 end)
 
-scenario("a C# read that throws is logged once and does not stop the hooks", function()
+scenario("a C# read that throws is logged once per round and does not stop the hooks", function()
     local randkluft = new_submarine("Randkluft")
     load_mod(player_outpost_opts(randkluft, { round_started = true, }))
     build_randkluft(randkluft)
@@ -800,11 +896,236 @@ scenario("a C# read that throws is logged once and does not stop the hooks", fun
     world.time = world.time + 31
     fire_hook("think")
     eq("adds 0 links", OutpostSupplyLines.total_added, 0)
-    local errors = 0
-    for _, line in ipairs(world.printed) do
-        if line:find("error (logged once)", 1, true) then errors = errors + 1 end
+    eq("error logged once", count_printed("[OutpostSupplyLines] error in get_player_outpost: "), 1)
+    eq("first line only", count_printed("stack"), 0)
+    fire_hook("roundEnd")
+    fire_hook("roundStart")
+    eq("the same fault is logged again next round", count_printed("[OutpostSupplyLines] error in get_player_outpost"), 2)
+end)
+
+scenario("one item or station that throws is skipped and reported; the others still link", function()
+    for _, periodic in ipairs({ false, true, }) do
+        local mode = periodic and "periodic pass" or "round start"
+        local randkluft = new_submarine("Randkluft")
+        load_mod(player_outpost_opts(randkluft, { round_started = true, }))
+        -- Created before the scan they are asserted on: a target whose HasTag throws, a station whose
+        -- linkedTo throws, and an item whose Prefab and HasTag both throw (identifier unreadable).
+        local bad_cab = new_item({ identifier = "brokencabinet", tags = "container,locker",
+            components = { "ItemContainer", }, sub = randkluft, throw_on = "HasTag", })
+        local bad_fab = new_item({ identifier = "brokenfabricator", tags = "fabricator",
+            components = { "Fabricator", "ItemContainer", }, sub = randkluft, throw_on = "linkedTo", })
+        new_item({ identifier = "anonymous", tags = "locker", components = { "ItemContainer", }, sub = randkluft,
+            throw_on = "Prefab", })
+        build_randkluft(randkluft)
+        if periodic then
+            world.time = world.time + 31
+            fire_hook("think")
+            check(mode .. " pass ends", drive_pass() ~= nil)
+        else
+            fire_hook("roundStart")
+        end
+        -- The 4 good sources x 13 targets, minus the saved link; the throwing station links nothing.
+        eq(mode .. " links every other pair", OutpostSupplyLines.last_scan_added, 4 * 13 - 1)
+        for _, sid in ipairs(EXPECTED_SOURCES) do
+            local ids = linked_ids(world.by_id[sid])
+            for _, tid in ipairs(EXPECTED_TARGETS) do
+                eq(mode .. " " .. label(sid) .. " -> " .. label(tid), ids[tid], 1)
+            end
+            eq(mode .. " " .. label(sid) .. " not -> the throwing cabinet", ids[bad_cab.ID], nil)
+        end
+        local _, bad_fab_total = linked_ids(bad_fab)
+        eq(mode .. " the throwing station gets no links", bad_fab_total, 0)
+        eq(mode .. " classify error names the item", count_printed("error in classify brokencabinet: "), 1)
+        eq(mode .. " link error names the station", count_printed("error in link brokenfabricator: "), 1)
+        eq(mode .. " unreadable identifier is reported too", count_printed("error in classify unreadable item: "), 1)
     end
-    eq("error logged once", errors, 1)
+end)
+
+scenario("toxic cabinets and player-built medical compartments are storage; the outpost's own compartments are not", function()
+    local randkluft = new_submarine("Randkluft")
+    load_mod(player_outpost_opts(randkluft))
+    build_randkluft(randkluft)
+    -- Tags from vanilla containers.xml:133 (toxcabinet), DLC DescendantContainers.xml:38
+    -- (descendanttoxcabinet) and OutpostItems.xml:834 (opdeco_medcompartment1); a built item also
+    -- carries "detachable", as every catalog-built item in the save does.
+    local tox = new_item({ identifier = "toxcabinet", tags = "container,toxcontainer",
+        components = { "ItemContainer", }, sub = randkluft, })
+    local built_tox = new_item({ identifier = "toxcabinet", tags = "container,toxcontainer,detachable",
+        components = { "ItemContainer", }, sub = randkluft, })
+    local desc_tox = new_item({ identifier = "descendanttoxcabinet",
+        tags = "container,toxcontainer,descendantcontainer,toxcabinet", components = { "ItemContainer", },
+        sub = randkluft, })
+    local built_medcomp = new_item({ identifier = "opdeco_medcompartment1",
+        tags = "container,suppliescontainer,detachable", components = { "ItemContainer", }, sub = randkluft, })
+    local outpost_medcomp = new_item({ identifier = "opdeco_medcompartment1", tags = "container,suppliescontainer",
+        components = { "ItemContainer", }, sub = randkluft, })
+    fire_hook("roundStart")
+    for _, sid in ipairs(EXPECTED_SOURCES) do
+        local ids = linked_ids(world.by_id[sid])
+        eq(label(sid) .. " -> toxcabinet", ids[tox.ID], 1)
+        eq(label(sid) .. " -> built toxcabinet", ids[built_tox.ID], 1)
+        eq(label(sid) .. " -> descendanttoxcabinet", ids[desc_tox.ID], 1)
+        eq(label(sid) .. " -> built medical compartment", ids[built_medcomp.ID], 1)
+        eq(label(sid) .. " not -> the outpost's medical compartment", ids[outpost_medcomp.ID], nil)
+    end
+end)
+
+scenario("think clock: a backwards clock rescans, a nil clock skips quietly, a nil round-start clock still rescans", function()
+    local randkluft = new_submarine("Randkluft")
+    load_mod(player_outpost_opts(randkluft, { time = 200, round_started = true, }))
+    new_item({ identifier = "chefsworkstation", tags = "workstation", components = { "Fabricator", "ItemContainer", },
+        sub = randkluft, })
+    new_item({ identifier = "steelcabinet", tags = "container,locker", components = { "ItemContainer", },
+        sub = randkluft, })
+    fire_hook("roundStart")
+    local reads = world.scans
+
+    world.time = 150
+    fire_hook("think")
+    eq("a clock 50 s behind the last scan rescans", world.scans, reads + 1)
+    drive_pass()
+
+    world.time = nil
+    for _ = 1, 5 do fire_hook("think") end
+    eq("a nil clock never scans", world.scans, reads + 1)
+    eq("a nil clock logs no error", count_printed("error in"), 0)
+
+    -- Round start without a clock leaves last_scan nil; the first think with a clock rescans.
+    fire_hook("roundEnd")
+    fire_hook("roundStart")
+    eq("round start without a clock still scans", world.scans, reads + 2)
+    eq("round start without a clock leaves last_scan nil", OutpostSupplyLines.last_scan, nil)
+    world.time = 300
+    fire_hook("think")
+    eq("the first think with a clock rescans", world.scans, reads + 3)
+    eq("its time is the new last_scan", OutpostSupplyLines.last_scan, 300)
+    eq("still no error", count_printed("error in"), 0)
+end)
+
+scenario("periodic pass: spread over several thinks, links the same set as the round-start scan", function()
+    for _, as_table in ipairs({ false, true, }) do
+        local randkluft = new_submarine("Randkluft")
+        load_mod(player_outpost_opts(randkluft, { round_started = true, items_as_table = as_table, }))
+        -- The outpost is empty at round start, so only the periodic pass can link the fixture.
+        eq("round start links nothing", OutpostSupplyLines.last_scan_added, 0)
+        local batch = OutpostSupplyLines.CLASSIFY_BATCH
+        -- The timings are measured at 25; a much larger batch brings back the one-frame hitch.
+        check("the classify batch stays small", batch <= 50)
+        -- Enough decor ahead of the fixture that classification needs at least three batches.
+        for i = 1, 2 * batch do
+            new_item({ identifier = "decor_" .. i, tags = "smallitem,decorative", components = {}, sub = randkluft, })
+        end
+        build_randkluft(randkluft)
+        local item_count = #world.by_sub[randkluft]
+
+        world.time = world.time + 31
+        local reads = world.scans
+        fire_hook("think")
+        eq("the first think reads the list once", world.scans, reads + 1)
+        local _, chef_after_start = linked_ids(world.by_id[6867])
+        eq("the first think links nothing", chef_after_start, 0)
+        fire_hook("think")
+        local _, chef_after_batch = linked_ids(world.by_id[6867])
+        eq("one classify batch links nothing", chef_after_batch, 0)
+        local thinks = drive_pass()
+        check("the pass ends", thinks ~= nil)
+        -- 1 fetch, ceil(items / batch) classify batches, then one think per station.
+        local classify_thinks = math.ceil(item_count / batch)
+        eq("thinks spent on the pass", 2 + (thinks or 0), 1 + classify_thinks + #EXPECTED_SOURCES)
+        check("at least three classify thinks", classify_thinks >= 3)
+        eq("the list is read once per pass", world.scans, reads + 1)
+        assert_randkluft_links()
+    end
+end)
+
+scenario("periodic pass: an item removed mid-pass is not linked, and a removed station links nothing", function()
+    local randkluft = new_submarine("Randkluft")
+    load_mod(player_outpost_opts(randkluft, { round_started = true, }))
+    local chef = new_item({ identifier = "chefsworkstation", tags = "workstation",
+        components = { "Fabricator", "ItemContainer", }, sub = randkluft, })
+    local fab = new_item({ identifier = "fabricator", tags = "fabricator",
+        components = { "Fabricator", "ItemContainer", }, sub = randkluft, })
+    local keep = new_item({ identifier = "steelcabinet", tags = "container,locker",
+        components = { "ItemContainer", }, sub = randkluft, })
+    local gone_after_classify = new_item({ identifier = "medcabinet", tags = "container,medcontainer",
+        components = { "ItemContainer", }, sub = randkluft, })
+    world.time = world.time + 31
+    fire_hook("think") -- fetch
+    fire_hook("think") -- classify (fewer items than one batch)
+    check("pass still running before linking", OutpostSupplyLines.pass ~= nil)
+    world.raw[gone_after_classify].removed = true
+    world.raw[fab].removed = true
+    check("the pass ends", drive_pass() ~= nil)
+    local ids, total = linked_ids(chef)
+    eq("chef links only the kept cabinet", total, 1)
+    eq("chef -> kept cabinet", ids[keep.ID], 1)
+    eq("chef not -> cabinet removed mid-pass", ids[gone_after_classify.ID], nil)
+    local _, fab_total = linked_ids(fab)
+    eq("station removed mid-pass gets no links", fab_total, 0)
+    eq("last_scan_added counts the one link", OutpostSupplyLines.last_scan_added, 1)
+end)
+
+-- Starts a periodic pass at Randkluft and classifies it fully, so the next think would link.
+local function start_randkluft_pass(outpost)
+    load_mod(player_outpost_opts(outpost, { round_started = true, }))
+    build_randkluft(outpost)
+    world.time = world.time + 31
+    fire_hook("think") -- fetch
+    local pass = OutpostSupplyLines.pass
+    for _ = 1, 100 do -- classify
+        if pass == nil or pass.next_item > pass.item_count then break end
+        fire_hook("think")
+    end
+    check("pass reached linking", OutpostSupplyLines.pass ~= nil and OutpostSupplyLines.total_added == 0)
+end
+
+scenario("periodic pass: round end mid-pass abandons it and adds nothing afterwards", function()
+    local randkluft = new_submarine("Randkluft")
+    start_randkluft_pass(randkluft)
+    fire_hook("roundEnd")
+    eq("no pass after round end", OutpostSupplyLines.pass, nil)
+    world.round_started = false
+    for _ = 1, 20 do fire_hook("think") end
+    eq("nothing linked after round end", OutpostSupplyLines.total_added, 0)
+    local _, chef_total = linked_ids(world.by_id[6867])
+    eq("chef has no links", chef_total, 0)
+end)
+
+scenario("periodic pass: a new round start replaces the pass in progress", function()
+    local randkluft = new_submarine("Randkluft")
+    start_randkluft_pass(randkluft)
+    fire_hook("roundStart")
+    eq("no pass after round start", OutpostSupplyLines.pass, nil)
+    eq("the round-start scan linked the fixture", OutpostSupplyLines.last_scan_added, 51)
+end)
+
+scenario("periodic pass: abandoned when the player outpost is no longer the same submarine", function()
+    local randkluft = new_submarine("Randkluft")
+    start_randkluft_pass(randkluft)
+    world.start_outpost = new_submarine("Other outpost")
+    for _ = 1, 20 do fire_hook("think") end
+    eq("no pass left", OutpostSupplyLines.pass, nil)
+    eq("nothing linked in the old outpost", OutpostSupplyLines.total_added, 0)
+    local _, chef_total = linked_ids(world.by_id[6867])
+    eq("chef has no links", chef_total, 0)
+end)
+
+scenario("player outpost: one summary line per round, and distinct lines for 0 stations or 0 containers", function()
+    local randkluft = new_submarine("Randkluft")
+    load_mod(player_outpost_opts(randkluft, { round_started = true, }))
+    -- Empty outpost at load: both zero lines.
+    eq("summary line", count_printed("player outpost: 0 stations, 0 containers"), 1)
+    eq("no station line", count_printed("player outpost: no crafting station found"), 1)
+    eq("no container line", count_printed("player outpost: no storage container found"), 1)
+    build_randkluft(randkluft)
+    world.time = world.time + 31
+    fire_hook("think")
+    drive_pass()
+    eq("a later scan in the same round adds no summary", count_printed("stations,"), 1)
+    fire_hook("roundEnd")
+    fire_hook("roundStart")
+    eq("next round logs its summary", count_printed("player outpost: 4 stations, 13 containers"), 1)
+    eq("and no zero line", count_printed("no crafting station found"), 1)
 end)
 
 scenario("benchmark: one full rescan of a 3000-item list", function()
@@ -836,6 +1157,84 @@ scenario("benchmark: one full rescan of a 3000-item list", function()
     real_print(string.format(
         "BENCHMARK: 3000-item rescan: first (51 links) %.2f ms, steady state %.2f ms (mean of %d)",
         first_ms, steady_ms, runs))
+end)
+
+scenario("benchmark: periodic pass over 3000 outpost items, per think", function()
+    local randkluft = new_submarine("Randkluft")
+    -- GetItems(false) returns a table, as in game; the iterator copy is timed separately below.
+    load_mod(player_outpost_opts(randkluft, { round_started = true, items_as_table = true, }))
+    build_randkluft(randkluft)
+    for i = 1, 3000 - #world.items do
+        new_item({ identifier = "decor_" .. i, tags = "smallitem,decorative", components = {}, sub = randkluft, })
+    end
+    eq("benchmark outpost item count", #world.by_sub[randkluft], 3000)
+
+    -- Times one pass: the fetch think (GetItems plus the copy) apart from every other think, whose
+    -- times are appended to `samples`.
+    local function timed_pass(samples)
+        world.time = world.time + 31
+        local t0 = os.clock()
+        fire_hook("think")
+        local fetch_ms = (os.clock() - t0) * 1000
+        local thinks = 1
+        while OutpostSupplyLines.pass ~= nil and thinks < 1000 do
+            t0 = os.clock()
+            fire_hook("think")
+            samples[#samples + 1] = (os.clock() - t0) * 1000
+            thinks = thinks + 1
+        end
+        return fetch_ms, thinks
+    end
+
+    local cold = {}
+    local cold_fetch, cold_thinks = timed_pass(cold)
+    eq("first pass adds 51", OutpostSupplyLines.last_scan_added, 51)
+    -- by_position[i] keeps the fastest of the 10 warm runs of think i: the work that think does,
+    -- without the GC and host pauses that land on random thinks.
+    local warm, warm_fetch, by_position = {}, 0, {}
+    for _ = 1, 10 do
+        local samples = {}
+        local f = timed_pass(samples)
+        if f > warm_fetch then warm_fetch = f end
+        for i, ms in ipairs(samples) do
+            warm[#warm + 1] = ms
+            by_position[i] = math.min(by_position[i] or ms, ms)
+        end
+    end
+    local worst_work = 0
+    for _, ms in ipairs(by_position) do worst_work = math.max(worst_work, ms) end
+    eq("later passes add 0", OutpostSupplyLines.last_scan_added, 0)
+    -- About 3 s at 60 thinks per second.
+    check("a pass ends within 180 thinks", cold_thinks <= 180, "took " .. tostring(cold_thinks))
+    table.sort(cold)
+    table.sort(warm)
+    local function pct(sorted, p) return sorted[math.max(1, math.ceil(#sorted * p))] end
+
+    -- The copy the mod makes of a collection that is not a table: GetItems(false) fetched first, then
+    -- its references copied (the stub builds its snapshot on the call, so this times iteration only).
+    world.items_as_table = false
+    local list = randkluft.proxy().GetItems(false)
+    local t0 = os.clock()
+    local copy = {}
+    local n = 0
+    for item in list do
+        n = n + 1
+        copy[n] = item
+    end
+    local copy_ms = (os.clock() - t0) * 1000
+    -- In game the list arrives as a fresh table, which the mod keeps and measures with # once.
+    local as_table = {}
+    for i = 1, n do as_table[i] = copy[i] end
+    t0 = os.clock()
+    eq("length of the table", #as_table, 3000)
+    local length_ms = (os.clock() - t0) * 1000
+    real_print(string.format(
+        "BENCHMARK: periodic pass, 3000 items, batch %d, %d thinks. Thinks excl. fetch, cold pass: median %.2f, "
+            .. "max %.2f ms; 10 warm passes: median %.2f, p95 %.2f, p99 %.2f, max %.2f ms, slowest think by its "
+            .. "fastest run %.2f ms. Fetch think (table) cold %.2f, warm max %.2f ms. Copy of 3000 refs from an "
+            .. "iterator %.2f ms; # of a 3000-entry table %.2f ms",
+        OutpostSupplyLines.CLASSIFY_BATCH, cold_thinks, pct(cold, 0.5), cold[#cold], pct(warm, 0.5), pct(warm, 0.95),
+        pct(warm, 0.99), warm[#warm], worst_work, cold_fetch, warm_fetch, copy_ms, length_ms))
 end)
 
 -- Run all scenarios -------------------------------------------------------------------------------

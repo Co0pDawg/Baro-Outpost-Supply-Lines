@@ -135,3 +135,109 @@ def test_build_happy_path(tmp_path: Path) -> None:
     assert sprite is not None
     assert sprite.get("texture") == "Content/Items/Workstations/workstations.png"
     assert text == bo.build_override_xml(game, DELTA)
+
+
+def make_full_game(tmp_path: Path, ammo_value: str = "1") -> Path:
+    """Write a fake install holding both planned items (ammo value as given)."""
+    chef = ITEM_XML.format(value="1")
+    ammo = ITEM_XML.format(value=ammo_value).replace(
+        'identifier="chefsworkstation"', 'identifier="securityammoworkstation"'
+    )
+    return make_game(tmp_path, f"<Items><Override>{chef}</Override>{ammo}</Items>")
+
+
+def test_parse_xml_file_malformed(tmp_path: Path) -> None:
+    """Malformed XML is an OverrideBuildError naming the file."""
+    path = tmp_path / "bad.xml"
+    path.write_text("<Items><Item></Items>", encoding="utf-8")
+    with pytest.raises(bo.OverrideBuildError, match=r"cannot parse .*bad\.xml"):
+        bo.parse_xml_file(path)
+
+
+def test_parse_xml_file_missing(tmp_path: Path) -> None:
+    """A missing file is an OverrideBuildError, not an OSError."""
+    with pytest.raises(bo.OverrideBuildError, match=r"cannot read"):
+        bo.parse_xml_file(tmp_path / "absent.xml")
+
+
+@pytest.mark.parametrize("name", ["", "   "])
+def test_read_package_name_empty(tmp_path: Path, name: str) -> None:
+    """An empty or blank package name stops the build."""
+    path = tmp_path / "filelist.xml"
+    path.write_text(f'<contentpackage name="{name}" />', encoding="utf-8")
+    with pytest.raises(bo.OverrideBuildError, match=r"no package name"):
+        bo.read_package_name(path)
+
+
+def test_write_overrides_lf_and_both_files(tmp_path: Path) -> None:
+    """Both overrides are written with LF line endings only."""
+    game = make_full_game(tmp_path / "game")
+    root = tmp_path / "repo"
+    written = bo.write_overrides(game, root)
+    assert written == [bo.output_path(d, root) for d in bo.PLANNED_DELTAS]
+    for path in written:
+        data = path.read_bytes()
+        assert b"\r" not in data
+        assert data.count(b"\n") > 1
+
+
+def test_write_overrides_writes_nothing_when_one_fails(tmp_path: Path) -> None:
+    """A failure on the second item leaves the first file as it was."""
+    game = make_full_game(tmp_path / "game", ammo_value="2")
+    root = tmp_path / "repo"
+    chef_path = bo.output_path(bo.PLANNED_DELTAS[0], root)
+    chef_path.parent.mkdir(parents=True)
+    chef_path.write_text("old", encoding="utf-8")
+    with pytest.raises(bo.OverrideBuildError, match=r"securityammoworkstation"):
+        bo.write_overrides(game, root)
+    assert chef_path.read_text(encoding="utf-8") == "old"
+
+
+def test_write_overrides_mkdir_failure(tmp_path: Path) -> None:
+    """A folder that cannot be created is an OverrideBuildError."""
+    game = make_full_game(tmp_path / "game")
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / bo.MOD_DIR_REL).write_text("a file where the folder goes", encoding="utf-8")
+    with pytest.raises(bo.OverrideBuildError, match=r"cannot create"):
+        bo.write_overrides(game, root)
+
+
+def test_main_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """main returns 0 after writing both files and 1 for a missing DLC."""
+    root = tmp_path / "repo"
+    monkeypatch.setattr(bo, "repo_root", lambda: root)
+    assert bo.main(["--game", str(tmp_path / "no-game")]) == 1
+    assert not root.exists()
+    game = make_full_game(tmp_path / "game")
+    assert bo.main(["--game", str(game)]) == 0
+    assert all(bo.output_path(d, root).is_file() for d in bo.PLANNED_DELTAS)
+
+
+def test_committed_overrides_hold_five_and_are_registered() -> None:
+    """The shipped files raise exactly the chef and ammo stations to 5.
+
+    Reads the committed files with no game install, and does not use
+    PLANNED_DELTAS, so a changed table cannot change what this expects.
+    """
+    mod = Path(__file__).resolve().parent.parent / "OutpostSupplyLines"
+    expected = {
+        "chefsworkstation_override.xml": "chefsworkstation",
+        "securityammoworkstation_override.xml": "securityammoworkstation",
+    }
+    assert sorted(p.name for p in (mod / "Items").glob("*.xml")) == sorted(expected)
+    for name, identifier in expected.items():
+        root = ET.parse(mod / "Items" / name).getroot()
+        assert root.tag == "Items"
+        assert [child.tag for child in root] == ["Override"]
+        items = list(root[0])
+        assert [(i.tag, i.get("identifier")) for i in items] == [("Item", identifier)]
+        values = [
+            e.get("MaximumRecipesPerTick")
+            for e in items[0].iter()
+            if "MaximumRecipesPerTick" in e.attrib
+        ]
+        assert values == ["5"]
+    filelist = ET.parse(mod / "filelist.xml").getroot()
+    registered = sorted(e.get("file") or "" for e in filelist if e.tag == "Item")
+    assert registered == sorted(f"%ModDir%/Items/{name}" for name in expected)

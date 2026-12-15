@@ -233,7 +233,10 @@ def build_override_xml(game_dir: Path, delta: PlannedDelta) -> str:
 
 
 def write_overrides(game_dir: Path, root: Path) -> list[Path]:
-    """Generate and write every override in ``PLANNED_DELTAS``.
+    """Generate every override in ``PLANNED_DELTAS``, then write them all.
+
+    Every text is built and validated before the first file is written, so a
+    failure while generating leaves every existing file unchanged.
 
     Args:
         game_dir: Root of the Barotrauma installation.
@@ -243,13 +246,16 @@ def write_overrides(game_dir: Path, root: Path) -> list[Path]:
         The written files.
 
     Raises:
-        OverrideBuildError: If generation or writing fails.
+        OverrideBuildError: If generation, creating a folder or writing fails.
     """
+    texts = [(delta, build_override_xml(game_dir, delta)) for delta in PLANNED_DELTAS]
     written: list[Path] = []
-    for delta in PLANNED_DELTAS:
-        text = build_override_xml(game_dir, delta)
+    for delta, text in texts:
         path = output_path(delta, root)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as err:
+            raise OverrideBuildError(f"cannot create {path.parent}: {err}") from err
         try:
             with path.open("w", encoding="utf-8", newline="\n") as handle:
                 handle.write(text)

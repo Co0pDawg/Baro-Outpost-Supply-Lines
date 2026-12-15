@@ -24,6 +24,7 @@ import sys
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 
@@ -39,13 +40,11 @@ ASSET_SUFFIX_RE = re.compile(r"\.(png|jpe?g|ogg|wav|xml)$", re.IGNORECASE)
 PATH_KEYS = frozenset({"texture", "file", "sound"})
 
 
-class Package:
+class Package(NamedTuple):
     """A content package as path resolution needs it: name and folder."""
 
-    def __init__(self, name: str, directory: Path) -> None:
-        """Store the package name and the folder holding its filelist."""
-        self.name = name
-        self.directory = directory
+    name: str
+    directory: Path
 
 
 def is_path_value(key: str, value: str) -> bool:
