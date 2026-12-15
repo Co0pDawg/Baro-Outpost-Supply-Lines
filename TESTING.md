@@ -46,6 +46,12 @@ does not prove a change works: check the behaviour itself.
   both offer cabinet contents.
 - [ ] Build a supplies cabinet with an ingredient in it, play 30 s: the fabricator offers it. The outpost's
   medical compartments are still not offered.
+- [ ] The chef's workstation offers fish held in the fisher's workstation (for example illusoroid mantle), and the
+  medical fabricator offers opium held in the diver-gatherer's workstation, without carrying them.
+- [ ] The rancher's and farmer's workstations' contents are not offered.
+- [ ] **Dwellers and linked cabinets (unknown):** note the uranium and thorium in the engineering cabinet
+  (`mediumsteelcabinet`, tag `outpostengcab`), advance a few work shifts with an electrician assigned, and check
+  whether those stacks shrink. If they do, dwellers draw from linked cabinets: report it.
 - [ ] Secure cabinet ingredients are available with the right ID card and not without it.
 - [ ] Vending machines and the research terminal do not offer cabinet contents.
 - [ ] Dwellers' dorm cabinets, diving suit lockers, oxygen tank shelves, ammo shelves and crates are not used as

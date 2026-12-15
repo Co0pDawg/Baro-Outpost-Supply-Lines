@@ -18,12 +18,17 @@ local SOURCE_IDENTIFIERS = {
     "descendantmedicalfabricator",
 }
 
--- Storage (targets): an ItemContainer and any one of these tags...
+-- Storage (targets): an ItemContainer and any one of these tags. fishcontainer and medfabcab are the
+-- fisher's and diver-gatherer's workstations, whose containers hold the catch the player would
+-- otherwise carry. Rancher (monsterfoodcontainer) and farmer (farmingsupplies) stations hold creature
+-- feed and seeds, not crafting stock, and stay out.
 local TARGET_TAGS = {
     "locker",
     "medcontainer",
     "outpoststoragecab",
     "outpostsupplycab",
+    "fishcontainer",
+    "medfabcab",
 }
 
 -- ...or every tag of any one of these sets. A supplies cabinet the player builds has
@@ -84,11 +89,11 @@ local function is_player_outpost_location(location)
     return tostring(id):lower() == PLAYER_OUTPOST_TYPE
 end
 
--- Returns the ID of the player-owned outpost submarine to link in, or nil when the current
+-- Returns the player-owned outpost submarine to link in, or nil when the current
 -- campaign location is not a player outpost. The game sets Level.StartLocation to the campaign's
 -- current location and names/teams Level.StartOutpost after it (Level.cs, GenerateOutposts), so
 -- StartOutpost is the current location's outpost; an NPC outpost at the far end is never used.
-local function get_player_outpost_sub_id()
+local function get_player_outpost()
     local session = Game.GameSession
     if session == nil then return nil end
     local campaign = session.Campaign
@@ -98,9 +103,7 @@ local function get_player_outpost_sub_id()
     local level = Level.Loaded
     if level == nil then return nil end
     if not is_player_outpost_location(level.StartLocation) then return nil end
-    local outpost = level.StartOutpost
-    if outpost == nil then return nil end
-    return outpost.ID
+    return level.StartOutpost
 end
 
 local function has_any_tag(item, tags)
@@ -148,23 +151,22 @@ end
 -- Links every crafting workstation in the current player-owned outpost submarine to every eligible
 -- storage container in that same submarine. Returns the number of new links added.
 function OSL.rescan()
-    local outpost_id = try("get_player_outpost_sub_id", get_player_outpost_sub_id)
-    if outpost_id == nil then
+    local outpost = try("get_player_outpost", get_player_outpost)
+    if outpost == nil then
         OSL.last_scan_added = 0
         return 0
     end
 
+    -- Submarine.GetItems(false) is Item.ItemList filtered in C# to items whose Submarine is this
+    -- outpost, without docked or connected subs (Submarine.cs GetItems / IsEntityFoundOnThisSub).
     local sources, targets = {}, {}
-    for item in Item.ItemList do
+    for item in outpost.GetItems(false) do
         if item ~= nil and item.Removed ~= true then
-            local sub = item.Submarine
-            if sub ~= nil and sub.ID == outpost_id then
-                if is_source_workstation(item) then
-                    sources[#sources + 1] = item
-                end
-                if is_target_container(item) then
-                    targets[#targets + 1] = item
-                end
+            if is_source_workstation(item) then
+                sources[#sources + 1] = item
+            end
+            if is_target_container(item) then
+                targets[#targets + 1] = item
             end
         end
     end

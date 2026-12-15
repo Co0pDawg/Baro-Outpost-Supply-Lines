@@ -5,8 +5,11 @@
 --
 -- Loads the real Lua/Autorun/outpost_supply_lines.lua against stub game globals that model what
 -- LuaCs/MoonSharp hand to Lua:
---   * C# collections (Item.ItemList, item.linkedTo) are iterated with a bare for-in, so the stubs are
---     function iterators, never tables, and have no GetEnumerator().
+--   * C# collections (Submarine.GetItems(false), Item.ItemList, item.linkedTo) are iterated with a bare
+--     for-in, so the stubs are function iterators, never tables, and have no GetEnumerator().
+--   * Submarine.GetItems(false) returns the items whose Submarine is that sub, without docked or
+--     connected subs (Submarine.cs GetItems -> GetEntities -> IsEntityFoundOnThisSub). Both it and
+--     Item.ItemList count as a scan (world.scans).
 --   * Engine objects are userdata: every read of item.Submarine returns a fresh object, so only IDs
 --     compare equal. Methods are called with a dot (item.HasTag("x")).
 --   * item.AddLinked(other) appends to linkedTo without deduplicating (LuaCs BarotraumaExtensions.cs,
@@ -82,16 +85,23 @@ local function new_location(type_id)
 end
 
 local function new_submarine(name)
-    local raw = { ID = new_id(), Name = name, }
-    local function make_proxy()
+    local sub = { raw = { ID = new_id(), Name = name, }, }
+    local function get_items(also_connected)
+        if also_connected ~= false then error("GetItems must be called with false") end
+        world.scans = world.scans + 1
+        -- The game filters in C#; the stub keeps a per-sub list so the filter costs no Lua time.
+        return enumerate(world.by_sub[sub] or {})
+    end
+    function sub.proxy()
         return setmetatable({}, {
             __index = function(_, key)
-                if key == "ID" then return raw.ID end
+                if key == "ID" then return sub.raw.ID end
+                if key == "GetItems" then return get_items end
                 return nil
             end,
         })
     end
-    return { raw = raw, proxy = make_proxy, }
+    return sub
 end
 
 local function parse_tags(tag_string)
@@ -149,6 +159,11 @@ local function new_item(opts)
     world.raw[proxy] = raw
     world.by_id[raw.ID] = proxy
     world.items[#world.items + 1] = proxy
+    if raw.sub ~= nil then
+        local own = world.by_sub[raw.sub] or {}
+        own[#own + 1] = proxy
+        world.by_sub[raw.sub] = own
+    end
     return proxy, raw
 end
 
@@ -172,7 +187,8 @@ local function install_stubs(opts)
         items = {},
         raw = {},
         by_id = {},
-        item_list_reads = 0,
+        by_sub = {},
+        scans = 0,
         paused = opts.paused == true,
         round_started = opts.round_started == true,
         is_campaign = opts.campaign ~= false,
@@ -240,7 +256,7 @@ local function install_stubs(opts)
     Item = setmetatable({}, {
         __index = function(_, key)
             if key == "ItemList" then
-                world.item_list_reads = world.item_list_reads + 1
+                world.scans = world.scans + 1
                 return enumerate(world.items)
             end
             return nil
@@ -428,8 +444,9 @@ local PREFAB_COMPONENTS = {
 -- Sources: both workstations (chef, electrician) and both fabricators.
 local EXPECTED_SOURCES = { 6867, 3655, 3496, 4252, }
 -- Targets: the storage cabinet kinds (steel, medium steel, medical, supplies) plus secure cabinets,
--- including the player-built supplies cabinet 6918 (suppliescontainer,container,detachable).
-local EXPECTED_TARGETS = { 5076, 5382, 7038, 3478, 7039, 4257, 5690, 6493, 6918, 3953, 5383, }
+-- including the player-built supplies cabinet 6918 (suppliescontainer,container,detachable), and the
+-- gatherer stations' containers: fisher 6185 (fishcontainer) and diver-gatherer 5903 (medfabcab).
+local EXPECTED_TARGETS = { 5076, 5382, 7038, 3478, 7039, 4257, 5690, 6493, 6918, 3953, 5383, 6185, 5903, }
 -- Every detachable or suppliescontainer item in the save that is not storage.
 local DETACHABLE_OR_SUPPLIES_NON_TARGETS = { 6917, 6919, 6863, 6864, 6865, 6866, 4696, 4698, 4699, 4700, 4701,
     4702, 4703, 4704, 7561, 7562, }
@@ -481,8 +498,8 @@ scenario("Randkluft: sources link to every storage cabinet and nothing else", fu
     fire_hook("roundStart")
 
     local sources, targets = id_set(EXPECTED_SOURCES), id_set(EXPECTED_TARGETS)
-    -- 4 sources x 11 targets, minus the fabricator -> 7038 link the save already has.
-    eq("new links added", OutpostSupplyLines.last_scan_added, 4 * 11 - 1)
+    -- 4 sources x 13 targets, minus the fabricator -> 7038 link the save already has.
+    eq("new links added", OutpostSupplyLines.last_scan_added, 4 * 13 - 1)
 
     for _, row in ipairs(RANDKLUFT_ITEMS) do
         local id = row[1]
@@ -528,7 +545,7 @@ scenario("Randkluft: vending machines, research devices and non-crafting worksta
     eq("descendantresearchstation with a Fabricator gets no links", research_total, 0)
 end)
 
-scenario("Randkluft: crew cabinets, suit lockers, tank shelves, crates and med compartments are never targets", function()
+scenario("Randkluft: crew cabinets, lockers, shelves, crates, med compartments, farmer/rancher stations never targets", function()
     local randkluft = new_submarine("Randkluft")
     load_mod(player_outpost_opts(randkluft))
     build_randkluft(randkluft)
@@ -539,7 +556,11 @@ scenario("Randkluft: crew cabinets, suit lockers, tank shelves, crates and med c
         tags = "suppliescontainer,container,detachable,outpostcrewcabinet", components = { "ItemContainer", },
         sub = randkluft, })
     fire_hook("roundStart")
-    local never = { 4437, 4471, 5587, 5588, 3362, 3364, 6861, 7016, 5384, 3273, crew_locker.ID, crew_supplies.ID, }
+    -- Rancher station: in the DLC, not in the save (tags from DLC Workstations.xml:3).
+    local rancher = new_item({ identifier = "ranchersworkstation", tags = "workstation,monsterfoodcontainer",
+        components = { "ItemContainer", "WorkstationComponent", }, sub = randkluft, })
+    local never = { 4437, 4471, 5587, 5588, 3362, 3364, 6861, 7016, 5384, 3273, crew_locker.ID, crew_supplies.ID,
+        5353, 6071, 6187, rancher.ID, }
     for _, id in ipairs(DETACHABLE_OR_SUPPLIES_NON_TARGETS) do never[#never + 1] = id end
     for _, sid in ipairs(EXPECTED_SOURCES) do
         local ids = linked_ids(world.by_id[sid])
@@ -597,7 +618,7 @@ scenario("Descendant fabricators link by identifier; research station and vendin
     end
 end)
 
-scenario("location type is not playeroutpost: nothing happens and Item.ItemList is never read", function()
+scenario("location type is not playeroutpost: nothing happens and no item is scanned", function()
     for _, loc_type in ipairs({ "City", "Outpost", "Research", "Military", "Mine", "BuddingOutpost",
         "DescendantOutpost", "Abandoned", }) do
         local outpost = new_submarine(loc_type)
@@ -607,7 +628,7 @@ scenario("location type is not playeroutpost: nothing happens and Item.ItemList 
         world.time = world.time + 60
         fire_hook("think")
         eq(loc_type .. " adds 0 links", OutpostSupplyLines.total_added, 0)
-        eq(loc_type .. " never reads Item.ItemList", world.item_list_reads, 0)
+        eq(loc_type .. " never scans items", world.scans, 0)
         local _, chef_links = linked_ids(world.by_id[6867])
         eq(loc_type .. " chef has 0 links", chef_links, 0)
     end
@@ -625,7 +646,7 @@ scenario("travelling from an NPC location to the player outpost does not link ei
     build_randkluft(randkluft)
     fire_hook("roundStart")
     eq("adds 0 links", OutpostSupplyLines.total_added, 0)
-    eq("never reads Item.ItemList", world.item_list_reads, 0)
+    eq("never scans items", world.scans, 0)
 end)
 
 scenario("not a campaign, or no level loaded: nothing happens", function()
@@ -634,13 +655,13 @@ scenario("not a campaign, or no level loaded: nothing happens", function()
     build_randkluft(outpost)
     fire_hook("roundStart")
     eq("non-campaign adds 0", OutpostSupplyLines.total_added, 0)
-    eq("non-campaign never reads Item.ItemList", world.item_list_reads, 0)
+    eq("non-campaign never scans items", world.scans, 0)
 
     load_mod(player_outpost_opts(outpost, { no_level = true, }))
     build_randkluft(outpost)
     fire_hook("roundStart")
     eq("no level adds 0", OutpostSupplyLines.total_added, 0)
-    eq("no level never reads Item.ItemList", world.item_list_reads, 0)
+    eq("no level never scans items", world.scans, 0)
 end)
 
 scenario("only the player outpost submarine: docked player sub and NPC end outpost stay unlinked", function()
@@ -686,22 +707,22 @@ scenario("think: rescans at most every 30 s, never while paused, and links a new
         components = { "ItemContainer", }, sub = randkluft, })
     fire_hook("roundStart")
     eq("round start links 1", OutpostSupplyLines.last_scan_added, 1)
-    local reads = world.item_list_reads
+    local reads = world.scans
 
     world.time = 110
     local cab2 = new_item({ identifier = "medcabinet", tags = "container,medcontainer",
         components = { "ItemContainer", }, sub = randkluft, })
     for _ = 1, 100 do fire_hook("think") end
-    eq("100 frames at +10 s do not scan", world.item_list_reads, reads)
+    eq("100 frames at +10 s do not scan", world.scans, reads)
 
     world.time = 135
     world.paused = true
     fire_hook("think")
-    eq("paused at +35 s does not scan", world.item_list_reads, reads)
+    eq("paused at +35 s does not scan", world.scans, reads)
 
     world.paused = false
     fire_hook("think")
-    eq("unpaused at +35 s scans once", world.item_list_reads, reads + 1)
+    eq("unpaused at +35 s scans once", world.scans, reads + 1)
     eq("only the new cabinet is linked", OutpostSupplyLines.last_scan_added, 1)
     local ids, total = linked_ids(chef)
     eq("chef has 2 links", total, 2)
@@ -710,15 +731,15 @@ scenario("think: rescans at most every 30 s, never while paused, and links a new
 
     world.time = 164
     fire_hook("think")
-    eq("+29 s after the rescan does not scan", world.item_list_reads, reads + 1)
+    eq("+29 s after the rescan does not scan", world.scans, reads + 1)
     world.time = 165
     fire_hook("think")
-    eq("+30 s after the rescan scans", world.item_list_reads, reads + 2)
+    eq("+30 s after the rescan scans", world.scans, reads + 2)
 
     world.round_started = false
     world.time = 500
     fire_hook("think")
-    eq("no scan between rounds", world.item_list_reads, reads + 2)
+    eq("no scan between rounds", world.scans, reads + 2)
 end)
 
 scenario("client and server both link; cl_reloadlua mid-round adds no hook and no link", function()
@@ -728,7 +749,7 @@ scenario("client and server both link; cl_reloadlua mid-round adds no hook and n
         build_randkluft(randkluft)
         fire_hook("roundStart")
         local side_name = side.client and "client" or "server"
-        eq(side_name .. " links", OutpostSupplyLines.last_scan_added, 43)
+        eq(side_name .. " links", OutpostSupplyLines.last_scan_added, 51)
 
         world.round_started = true
         run_script()
@@ -737,14 +758,14 @@ scenario("client and server both link; cl_reloadlua mid-round adds no hook and n
         eq(side_name .. " roundEnd hook not duplicated", count_hooks("roundEnd"), 1)
         eq(side_name .. " reload adds no link", OutpostSupplyLines.last_scan_added, 0)
         local _, chef_total = linked_ids(world.by_id[6867])
-        eq(side_name .. " chef still has 11 links", chef_total, 11)
+        eq(side_name .. " chef still has 13 links", chef_total, 13)
     end
 end)
 
 scenario("removed items, a station without a Fabricator, and an item that is both are handled", function()
     local randkluft = new_submarine("Randkluft")
     load_mod(player_outpost_opts(randkluft))
-    local hybrid = new_item({ identifier = "hybrid_station", tags = "workstation,locker",
+    local hybrid = new_item({ identifier = "hybrid_station", tags = "workstation,fishcontainer",
         components = { "Fabricator", "ItemContainer", }, sub = randkluft, })
     local no_fab = new_item({ identifier = "ranchersworkstation", tags = "workstation",
         components = { "ItemContainer", }, sub = randkluft, })
@@ -804,7 +825,7 @@ scenario("benchmark: one full rescan of a 3000-item list", function()
     local t0 = os.clock()
     local added = OutpostSupplyLines.rescan()
     local first_ms = (os.clock() - t0) * 1000
-    eq("first rescan adds 43", added, 43)
+    eq("first rescan adds 51", added, 51)
 
     local runs = 20
     t0 = os.clock()
@@ -812,7 +833,7 @@ scenario("benchmark: one full rescan of a 3000-item list", function()
     local steady_ms = (os.clock() - t0) * 1000 / runs
     eq("steady rescans add 0", OutpostSupplyLines.last_scan_added, 0)
     real_print(string.format(
-        "BENCHMARK: 3000-item rescan: first (43 links) %.2f ms, steady state %.2f ms (mean of %d)",
+        "BENCHMARK: 3000-item rescan: first (51 links) %.2f ms, steady state %.2f ms (mean of %d)",
         first_ms, steady_ms, runs))
 end)
 
