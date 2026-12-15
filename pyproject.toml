@@ -1,0 +1,32 @@
+# Development tooling for the override generator and verifier. Not a distributable package (the mod is
+# the OutpostSupplyLines/ folder), so there is no [build-system].
+[project]
+name = "outpost-supply-lines"
+version = "0.1.0"
+description = "Barotrauma mod: outpost crafting from storage, faster chef and ammo workstations."
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4",
+    "pytest>=8",
+    "ruff>=0.17",
+]
+
+[tool.ruff]
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["build_override"]
+
+[tool.mypy]
+strict = true
+mypy_path = "tools"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tools"]
