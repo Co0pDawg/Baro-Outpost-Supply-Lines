@@ -555,10 +555,11 @@ scenario("Randkluft: crew cabinets, lockers, shelves, crates, med compartments, 
     local crew_supplies = new_item({ identifier = "opdeco_cabinetsdorm",
         tags = "suppliescontainer,container,detachable,outpostcrewcabinet", components = { "ItemContainer", },
         sub = randkluft, })
-    fire_hook("roundStart")
-    -- Rancher station: in the DLC, not in the save (tags from DLC Workstations.xml:3).
+    -- Rancher station: in the DLC, not in the save (tags from DLC Workstations.xml:3). Created before
+    -- the scan runs, or the "never a target" assertion below could not fail.
     local rancher = new_item({ identifier = "ranchersworkstation", tags = "workstation,monsterfoodcontainer",
         components = { "ItemContainer", "WorkstationComponent", }, sub = randkluft, })
+    fire_hook("roundStart")
     local never = { 4437, 4471, 5587, 5588, 3362, 3364, 6861, 7016, 5384, 3273, crew_locker.ID, crew_supplies.ID,
         5353, 6071, 6187, rancher.ID, }
     for _, id in ipairs(DETACHABLE_OR_SUPPLIES_NON_TARGETS) do never[#never + 1] = id end
