@@ -6,7 +6,7 @@ Lets you craft from your own outpost's storage cabinets without carrying supplie
 
 ## Get it
 
-Not on the Workshop yet. To install it from this repo, copy the `OutpostSupplyLines` folder into your Barotrauma `LocalMods` folder, then enable it in **Settings → Mods**.
+[Outpost Supply Lines on the Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3856852930). To install it from this repo instead, copy the `OutpostSupplyLines` folder into your Barotrauma `LocalMods` folder, then enable it in **Settings → Mods**.
 
 Requirements:
 
