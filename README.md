@@ -62,3 +62,5 @@ How the linking and the generated workstation overrides work, and the build and 
 
 MIT for the code, see [LICENSE](LICENSE). The generated override files are copies of Home & Harbor content and
 reference the DLC's own art and sound, which stay with the DLC.
+
+<sub>🤖 Generated with [Claude Code](https://claude.com/claude-code), built with [Orc-istration](https://github.com/Co0pDawg/Orc-istration) 🧌 in [Orca ADE](https://github.com/stablyai/orca) 🐋</sub>
